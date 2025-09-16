@@ -1,0 +1,185 @@
+WITH all_session_page_views AS (
+  SELECT
+    PARSE_DATE('%Y%m%d', g.event_date) AS date,
+    concat(g.user_pseudo_id,(SELECT value.int_value FROM UNNEST(g.event_params) WHERE key = 'ga_session_id')) as session_id,
+    g.event_timestamp,
+    (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') AS page_location,
+    CASE
+        WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') = 'https://www.yeti.com/' OR
+             (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') = 'https://www.yeti.com' OR
+             (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE 'https://www.yeti.com/?%' THEN 'Homepage'
+        WHEN REGEXP_CONTAINS(
+                (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location'),
+                r'^https://www.yeti.com/(?:[a-z0-9-]+/)+[a-z0-9-]+.html(?:[?#].*)?$'
+            ) AND NOT REGEXP_CONTAINS(
+                (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location'),
+                r'/stories/'
+            ) THEN 'PDP'
+        WHEN REGEXP_CONTAINS(
+                (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location'),
+                r'(?:/drinkware|/coolers|/bags|/outdoor-living|/outdoor-kitchen|/collections|/shop-by-color|/shop-by-activity|/dogs|/new-arrivals|/sports|/gift-guide|/best-sellers|/cargo|/apparel|/coolers/soft-cooler|/coolers/hard-coolers|\\D+hydration(?:[?#]|$)|(?:\\D+coffee-tea)(?:[?#]|$)|(?:\\D+barware)(?:[?#]|$)|(?:\\D+cookware)(?:[?#]|$)|(?:\\D+-bags)(?:[?#]|$))'
+            ) THEN 'PLP'
+        ELSE 'other'
+    END AS page_type,
+    CASE
+       WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE '%drinkware%' THEN '/drinkware'
+       WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE '%coolers%' THEN '/coolers'
+       WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE '%bags%' THEN '/bags'
+       WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE '%cargo%' THEN '/cargo'
+       WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE '%apparel%' THEN '/apparel'
+       WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE '%outdoor-kitchen%' THEN '/outdoor-kitchen'
+       WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE '%outdoor-living%' THEN '/outdoor-living'
+       ELSE 'other'
+    END AS product_category
+  FROM `yeti-prod-edw.analytics_360400302.events_*` g
+  WHERE
+    _TABLE_SUFFIX BETWEEN '20231231' AND FORMAT_DATE('%Y%m%d', CURRENT_DATE('US/Central') - 1)
+    AND g.event_name = 'page_view'
+    AND (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') IS NOT NULL
+)
+
+-- CTE to identify the first page view of each session and extract its session-level attributes.
+-- This uses the GA4-provided ga_session_id for consistency if it's reliable.
+,session_landing_info AS (
+  SELECT
+    PARSE_DATE('%Y%m%d', g.event_date) AS date,
+    concat(g.user_pseudo_id,(SELECT value.int_value FROM UNNEST(g.event_params) WHERE key = 'ga_session_id')) as session_id,
+    (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') AS landing_page_location,
+    CASE
+        WHEN (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') = 'https://www.yeti.com/' OR
+             (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') = 'https://www.yeti.com' OR
+             (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location') LIKE 'https://www.yeti.com/?%' THEN 'Homepage'
+        WHEN REGEXP_CONTAINS(
+                (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location'),
+                r'^https://www.yeti.com/(?:[a-z0-9-]+/)+[a-z0-9-]+.html(?:[?#].*)?$'
+            ) AND NOT REGEXP_CONTAINS(
+                (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location'),
+                r'/stories/'
+            ) THEN 'PDP'
+        WHEN REGEXP_CONTAINS(
+                (SELECT value.string_value FROM UNNEST(g.event_params) WHERE key = 'page_location'),
+                r'(?:/drinkware|/coolers|/bags|/outdoor-living|/outdoor-kitchen|/collections|/shop-by-color|/shop-by-activity|/dogs|/new-arrivals|/sports|/gift-guide|/best-sellers|/cargo|/apparel|/coolers/soft-cooler|/coolers/hard-coolers|\\D+hydration(?:[?#]|$)|(?:\\D+coffee-tea)(?:[?#]|$)|(?:\\D+barware)(?:[?#]|$)|(?:\\D+cookware)(?:[?#]|$)|(?:\\D+-bags)(?:[?#]|$))'
+            ) THEN 'PLP'
+        ELSE 'other'
+    END AS landing_page_type,
+    g.event_timestamp
+  FROM `yeti-prod-edw.analytics_360400302.events_*` g
+  WHERE
+    _TABLE_SUFFIX BETWEEN '20231231' AND FORMAT_DATE('%Y%m%d', CURRENT_DATE('US/Central') - 1)
+    AND g.event_name = 'page_view'
+),
+
+-- CTE to identify the first event within each session for reliable session ID and landing page details.
+-- This ensures we have one row per unique session (using ga_session_id as the identifier).
+unique_session_base_info AS (
+    SELECT
+        date,
+        session_id,
+        landing_page_location,
+        landing_page_type AS landing_page_category,
+        event_timestamp AS session_start_timestamp
+    FROM (
+        SELECT
+            date,
+            session_id,
+            landing_page_location,
+            landing_page_type,
+            event_timestamp,
+            ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY date ASC, event_timestamp ASC) AS rn
+        FROM session_landing_info
+        WHERE session_id IS NOT NULL
+    )
+    WHERE rn = 1
+),
+
+-- CTE to pivot the page types and product categories.
+-- This will create a row for each session, with boolean/count columns for each category.
+session_attribute_pivot AS (
+    SELECT
+        sli.session_id,
+        sli.date AS session_date,
+        landing_page_category,
+        fc.fiscal_day_of_year,
+        fc.fiscal_week,
+        fc.fiscal_month,
+        fc.fiscal_quarter,
+        fc.fiscal_year,
+
+        -- Pivot Page Types: Create a column for each unique page_type, indicating its presence.
+        MAX(CASE WHEN page_type = 'Homepage' THEN 1 ELSE 0 END) AS visited_homepage,
+        MAX(CASE WHEN page_type = 'PDP' THEN 1 ELSE 0 END) AS visited_pdp,
+        MAX(CASE WHEN page_type = 'PLP' THEN 1 ELSE 0 END) AS visited_plp,
+        MAX(CASE WHEN page_type = 'other' THEN 1 ELSE 0 END) AS visited_other_page,
+
+        -- Pivot Product Categories: Create a column for each unique product_category, indicating its presence.
+        MAX(CASE WHEN product_category = '/drinkware' THEN 1 ELSE 0 END) AS visited_drinkware,
+        MAX(CASE WHEN product_category = '/coolers' THEN 1 ELSE 0 END) AS visited_coolers,
+        MAX(CASE WHEN product_category = '/bags' THEN 1 ELSE 0 END) AS visited_bags,
+        MAX(CASE WHEN product_category = '/cargo' THEN 1 ELSE 0 END) AS visited_cargo,
+        MAX(CASE WHEN product_category = '/apparel' THEN 1 ELSE 0 END) AS visited_apparel,
+        MAX(CASE WHEN product_category = '/outdoor-kitchen' THEN 1 ELSE 0 END) AS visited_outdoor_kitchen,
+        MAX(CASE WHEN product_category = '/outdoor-living' THEN 1 ELSE 0 END) AS visited_outdoor_living,
+        MAX(CASE WHEN product_category = 'other' THEN 1 ELSE 0 END) AS visited_other_product_category,
+
+
+    FROM all_session_page_views sli
+    LEFT JOIN unique_session_base_info aspv
+        ON sli.session_id = aspv.session_id
+    LEFT JOIN `yeti-prod-edw.views.tb_fiscal_calendar_today` fc
+        ON fc.fiscal_date = sli.date -- Fiscal date tied to the session's landing date
+    WHERE aspv.session_id is not null
+    GROUP BY 1,2,3,4,5,6,7,8
+),
+
+-- Final CTE to prepare the output for integration into other views.
+-- Each row represents a unique session, with boolean/count columns for each category.
+sessions_final AS (
+  SELECT
+    session_id,
+    session_date,
+    landing_page_category,
+    visited_homepage,
+    visited_pdp,
+    visited_plp,
+    visited_other_page,
+    visited_drinkware,
+    visited_coolers,
+    visited_bags,
+    visited_cargo,
+    visited_apparel,
+    visited_outdoor_kitchen,
+    visited_outdoor_living,
+    visited_other_product_category,
+    fiscal_day_of_year,
+    fiscal_week,
+    fiscal_month,
+    fiscal_quarter,
+    fiscal_year
+  FROM session_attribute_pivot
+)
+
+-- ** Final SELECT Statement **
+-- This statement presents the final aggregated session data with relevant metrics and fiscal dimensions.
+-- Each row represents a unique session.
+SELECT
+  session_id,
+  session_date,
+  landing_page_category,
+  visited_homepage,
+  visited_pdp,
+  visited_plp,
+  visited_other_page,
+  visited_drinkware,
+  visited_coolers,
+  visited_bags,
+  visited_cargo,
+  visited_apparel,
+  visited_outdoor_kitchen,
+  visited_outdoor_living,
+  visited_other_product_category,
+  fiscal_day_of_year,
+  fiscal_week,
+  fiscal_month,
+  fiscal_quarter,
+  fiscal_year
+FROM sessions_final
